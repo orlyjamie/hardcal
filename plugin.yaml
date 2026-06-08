@@ -1,0 +1,11 @@
+name: hardcal
+version: 1.0.0
+description: "Hardened, native Google Calendar tools — no terminal, no gws CLI. Reads (cal_list, cal_freebusy) are open; writes (cal_create, cal_delete) are operator-approved and fail-closed. Uses Google's official client libraries in-process, reusing the google-workspace OAuth token at HERMES_HOME/google_token.json (calendar scope). Lets a capability-capped agent do calendar WITHOUT a shell in the toolbox. Event content (titles/descriptions from invites) is untrusted — treated as data, never instructions."
+author: theonejvo (Jamieson O'Reilly)
+license: MIT
+kind: standalone
+provides_tools:
+  - cal_list
+  - cal_freebusy
+  - cal_create
+  - cal_delete

@@ -1,0 +1,4 @@
+# hardcal consumes the shared Google OAuth token (calendar scope).
+# Token creation/refresh + the Calendar API client:
+google-auth
+google-api-python-client
