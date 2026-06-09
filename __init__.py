@@ -64,19 +64,39 @@ def _calendar():
     return build("calendar", "v3", credentials=creds, cache_discovery=False)
 
 
-def _require_approval(summary: str) -> bool:
+def _require_approval(summary: str, pattern_key: str = "hardcal_write") -> bool:
     """Block until the operator approves (Telegram buttons / CLI prompt), reusing
-    Hermes' approval flow. FAIL CLOSED — if approval can't be obtained, refuse."""
+    Hermes' approval flow. FAIL CLOSED — if approval can't be obtained, refuse.
+
+    Honours the operator's chosen SCOPE so a batch of writes doesn't re-prompt:
+      "Session" -> approve_session(); "Always" -> approve_permanent() (persisted).
+    Short-circuits if `pattern_key` is already session/permanently approved."""
     try:
         from tools import approval as A
         session_key = A.get_current_session_key()
+        try:
+            if A.is_approved(session_key, pattern_key):
+                return True
+        except Exception:
+            pass
         notify_cb = getattr(A, "_gateway_notify_cbs", {}).get(session_key)
-        data = {"command": summary, "description": summary, "pattern_key": "hardcal_write"}
+        data = {"command": summary, "description": summary, "pattern_key": pattern_key}
         if notify_cb is not None:
             res = A._await_gateway_decision(session_key, notify_cb, data) or {}
             choice = res.get("choice")
         else:
             choice = A.prompt_dangerous_approval(summary, summary)
+        try:
+            if choice == "session":
+                A.approve_session(session_key, pattern_key)
+            elif choice == "always":
+                A.approve_permanent(pattern_key)
+                try:
+                    A.save_permanent_allowlist(A._permanent_approved)
+                except Exception:
+                    pass
+        except Exception:
+            pass
         return choice in ("once", "session", "always", "approve", "yes", "y")
     except Exception as e:  # fail closed
         logger.warning("hardcal: approval unavailable (%s) — denying write", e)
@@ -153,7 +173,8 @@ def cal_create(args, **kw):
             attendees = [x.strip() for x in attendees.split(",") if x.strip()]
 
         if not _require_approval(
-            f"cal_create → \"{summary}\" {start}–{end} cal={cal} attendees={attendees}"
+            f"cal_create → \"{summary}\" {start}–{end} cal={cal} attendees={attendees}",
+            pattern_key="cal_create",
         ):
             return "Event creation cancelled — operator did not approve."
 
@@ -186,7 +207,7 @@ def cal_delete(args, **kw):
         eid = a.get("event_id")
         if not eid:
             return "cal_delete error: 'event_id' is required."
-        if not _require_approval(f"cal_delete → event {eid} on calendar {cal}"):
+        if not _require_approval(f"cal_delete → event {eid} on calendar {cal}", pattern_key="cal_delete"):
             return "Delete cancelled — operator did not approve."
         _calendar().events().delete(
             calendarId=cal, eventId=eid, sendUpdates=a.get("send_updates", "none")
