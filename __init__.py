@@ -103,10 +103,24 @@ def _require_approval(summary: str, pattern_key: str = "hardcal_write") -> bool:
         return False
 
 
+def _parse_iso(s):
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
 def _window(a: dict, default_days: int):
     now = datetime.now(timezone.utc)
+    days = int(a.get("days", default_days) or default_days)
     time_min = a.get("start") or now.isoformat()
-    time_max = a.get("end") or (now + timedelta(days=int(a.get("days", default_days) or default_days))).isoformat()
+    if a.get("end"):
+        time_max = a["end"]
+    else:
+        # Default end is start + days (as the schema says) — anchoring on `now`
+        # would invert the window whenever start is more than `days` out.
+        base = _parse_iso(time_min) or now
+        time_max = (base + timedelta(days=days)).isoformat()
     return time_min, time_max
 
 
@@ -171,9 +185,13 @@ def cal_create(args, **kw):
         attendees = a.get("attendees") or []
         if isinstance(attendees, str):
             attendees = [x.strip() for x in attendees.split(",") if x.strip()]
+        send_updates = a.get("send_updates", "none")
 
+        # send_updates is on the card because "all" emails every attendee — egress
+        # the operator must see before approving.
         if not _require_approval(
-            f"cal_create → \"{summary}\" {start}–{end} cal={cal} attendees={attendees}",
+            f"cal_create → \"{summary}\" {start}–{end} cal={cal} attendees={attendees} "
+            f"send_updates={send_updates}",
             pattern_key="cal_create",
         ):
             return "Event creation cancelled — operator did not approve."
@@ -193,7 +211,7 @@ def cal_create(args, **kw):
         if attendees:
             body["attendees"] = [{"email": x} for x in attendees]
         ev = svc.events().insert(
-            calendarId=cal, body=body, sendUpdates=a.get("send_updates", "none")
+            calendarId=cal, body=body, sendUpdates=send_updates
         ).execute()
         return f"Created ✓ {ev.get('summary')} (id={ev.get('id')}) {ev.get('htmlLink', '')}".strip()
     except Exception as e:
@@ -207,11 +225,24 @@ def cal_delete(args, **kw):
         eid = a.get("event_id")
         if not eid:
             return "cal_delete error: 'event_id' is required."
-        if not _require_approval(f"cal_delete → event {eid} on calendar {cal}", pattern_key="cal_delete"):
+        svc = _calendar()
+        # Show the operator WHAT they're deleting, not just an opaque id. One
+        # extra read on a gated path; fall back to the bare id if it fails.
+        desc = f"event {eid}"
+        try:
+            ev = svc.events().get(calendarId=cal, eventId=eid).execute()
+            start = (ev.get("start") or {})
+            when = start.get("dateTime") or start.get("date") or "?"
+            desc = f"\"{ev.get('summary') or '(no title)'}\" at {when} (id={eid})"
+        except Exception:
+            pass
+        send_updates = a.get("send_updates", "none")
+        if not _require_approval(
+            f"cal_delete → {desc} on calendar {cal} send_updates={send_updates}",
+            pattern_key="cal_delete",
+        ):
             return "Delete cancelled — operator did not approve."
-        _calendar().events().delete(
-            calendarId=cal, eventId=eid, sendUpdates=a.get("send_updates", "none")
-        ).execute()
+        svc.events().delete(calendarId=cal, eventId=eid, sendUpdates=send_updates).execute()
         return f"Deleted ✓ event {eid}"
     except Exception as e:
         return f"cal_delete error: {e}"
@@ -293,7 +324,24 @@ CAL_DELETE_SCHEMA = {
 }
 
 
+def _check_approval_contract() -> None:
+    """The write gate leans on private tools.approval members. If a Hermes upgrade
+    renames them, cal_create/cal_delete fail closed (deny) — warn at startup."""
+    try:
+        from tools import approval as A
+        missing = [n for n in ("get_current_session_key", "is_approved",
+                               "_gateway_notify_cbs", "_await_gateway_decision",
+                               "prompt_dangerous_approval", "approve_session",
+                               "approve_permanent") if not hasattr(A, n)]
+        if missing:
+            logger.warning("hardcal: tools.approval is missing %s — calendar writes "
+                           "will fail closed (deny) until this plugin is updated", missing)
+    except Exception as e:
+        logger.warning("hardcal: tools.approval unavailable (%s) — calendar writes will fail closed", e)
+
+
 def register(ctx) -> None:
+    _check_approval_contract()
     ctx.register_tool(name="cal_list", toolset="hardcal", schema=CAL_LIST_SCHEMA,
                       handler=cal_list, description="List calendar events", emoji="\U0001F4C5")
     ctx.register_tool(name="cal_freebusy", toolset="hardcal", schema=CAL_FREEBUSY_SCHEMA,
